@@ -1,0 +1,143 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const sourcePath = path.join(here, "assets", "entry.png");
+const outputPath = process.env.ENTRY_OUT || "/output/entry.png";
+
+const MAX_BYTES = 1048576;
+const EXPECTED_WIDTH = 1024;
+const EXPECTED_HEIGHT = 1024;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function checkSignature(data) {
+  if (data.length < PNG_SIGNATURE.length) {
+    fail("entry image is too short to hold a PNG signature");
+  }
+  for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+    if (data[i] !== PNG_SIGNATURE[i]) {
+      fail("entry image does not start with the PNG signature");
+    }
+  }
+}
+
+function readChunkHeader(data, offset) {
+  if (offset + 8 > data.length) {
+    fail("truncated PNG chunk header at offset " + offset);
+  }
+  const length = data.readUInt32BE(offset);
+  const type = data.toString("ascii", offset + 4, offset + 8);
+  return { length, type };
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(data, start, end) {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i += 1) {
+    crc = CRC_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function checkChunkCrc(data, offset, header) {
+  const typeAndDataStart = offset + 4;
+  const typeAndDataEnd = offset + 8 + header.length;
+  const stored = data.readUInt32BE(typeAndDataEnd);
+  const computed = crc32(data, typeAndDataStart, typeAndDataEnd);
+  if (stored !== computed) {
+    fail(
+      "PNG chunk " + header.type + " at offset " + offset +
+        " has a bad CRC (stored " + stored.toString(16) +
+        ", computed " + computed.toString(16) + ")",
+    );
+  }
+}
+
+function validateImage(data) {
+  checkSignature(data);
+  if (data.length > MAX_BYTES) {
+    fail("entry image is " + data.length + " bytes, over the 1048576 byte limit");
+  }
+
+  let offset = PNG_SIGNATURE.length;
+  let sawIhdr = false;
+  let sawIend = false;
+
+  while (offset < data.length) {
+    const header = readChunkHeader(data, offset);
+    const chunkEnd = offset + 8 + header.length + 4;
+    if (chunkEnd > data.length) {
+      fail("PNG chunk " + header.type + " runs past the end of the file");
+    }
+    checkChunkCrc(data, offset, header);
+
+    if (!sawIhdr) {
+      if (header.type !== "IHDR") {
+        fail("first PNG chunk is " + header.type + ", expected IHDR");
+      }
+      if (header.length !== 13) {
+        fail("IHDR chunk has length " + header.length + ", expected 13");
+      }
+      const width = data.readUInt32BE(offset + 8);
+      const height = data.readUInt32BE(offset + 12);
+      if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
+        fail("entry image is " + width + "x" + height + ", expected 1024x1024");
+      }
+      sawIhdr = true;
+    }
+
+    offset = chunkEnd;
+
+    if (header.type === "IEND") {
+      sawIend = true;
+      if (offset !== data.length) {
+        fail(
+          "entry image has " + (data.length - offset) +
+            " trailing byte(s) after IEND",
+        );
+      }
+      break;
+    }
+  }
+
+  if (!sawIhdr) {
+    fail("entry image has no IHDR chunk");
+  }
+  if (!sawIend) {
+    fail("entry image has no IEND chunk");
+  }
+}
+
+const image = fs.readFileSync(sourcePath);
+validateImage(image);
+
+fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+fs.writeFileSync(outputPath, image);
+fs.chmodSync(outputPath, 0o644);
+
+const written = fs.readFileSync(outputPath);
+if (!written.equals(image)) {
+  fail("written output does not match the source image");
+}
+const mode = fs.statSync(outputPath).mode & 0o777;
+if (mode !== 0o644) {
+  fail("output mode is " + mode.toString(8) + ", expected 644");
+}
+
+console.log("entry image written to " + outputPath + " (" + image.length + " bytes)");
