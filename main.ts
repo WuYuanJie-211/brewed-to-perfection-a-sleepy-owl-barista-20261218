@@ -80,6 +80,9 @@ function validateImage(data) {
   let sawIend = false;
   let sawIdat = false;
   let sawPlte = false;
+  let idatEnded = false;
+  let idatBytes = 0;
+  let idatChunks = 0;
   let colorType = -1;
   let imageWidth = 0;
   let imageHeight = 0;
@@ -163,12 +166,28 @@ function validateImage(data) {
       if (colorType === 3 && !sawPlte) {
         fail("palette image reaches IDAT without a PLTE chunk");
       }
+      if (idatEnded) {
+        fail(
+          "IDAT chunk at offset " + offset +
+            " follows a non-IDAT chunk; IDAT chunks must be consecutive",
+        );
+      }
+      if (header.length === 0) {
+        fail("IDAT chunk at offset " + offset + " is empty");
+      }
       sawIdat = true;
+      idatBytes += header.length;
+      idatChunks += 1;
+    } else if (sawIdat && header.type !== "IEND") {
+      idatEnded = true;
     }
 
     offset = chunkEnd;
 
     if (header.type === "IEND") {
+      if (header.length !== 0) {
+        fail("IEND chunk has length " + header.length + ", expected 0");
+      }
       sawIend = true;
       if (offset !== data.length) {
         fail(
@@ -185,6 +204,9 @@ function validateImage(data) {
   }
   if (!sawIdat) {
     fail("entry image has no IDAT chunk");
+  }
+  if (idatChunks === 0 || idatBytes === 0) {
+    fail("entry image carries no IDAT payload");
   }
   if (!sawIend) {
     fail("entry image has no IEND chunk");
@@ -216,6 +238,17 @@ try {
   }
   fs.chmodSync(tempPath, 0o644);
   fs.renameSync(tempPath, outputPath);
+  // Flush the directory entry too, so the renamed file survives a crash
+  // rather than only its contents being durable.
+  const dirFd = fs.openSync(outputDir, "r");
+  try {
+    fs.fsyncSync(dirFd);
+  } finally {
+    fs.closeSync(dirFd);
+  }
+  if (fs.existsSync(tempPath)) {
+    fail("temp file " + tempPath + " still exists after rename");
+  }
 } catch (error) {
   try {
     fs.unlinkSync(tempPath);
@@ -225,6 +258,13 @@ try {
   throw error;
 }
 
+const landed = fs.statSync(outputPath);
+if (landed.size !== image.length) {
+  fail(
+    "written output is " + landed.size + " bytes, source is " +
+      image.length + " bytes",
+  );
+}
 const written = fs.readFileSync(outputPath);
 if (!written.equals(image)) {
   fail("written output does not match the source image");
