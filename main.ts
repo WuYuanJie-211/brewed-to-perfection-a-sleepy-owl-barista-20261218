@@ -79,8 +79,18 @@ function validateImage(data) {
   let sawIhdr = false;
   let sawIend = false;
   let sawIdat = false;
+  let sawPlte = false;
+  let colorType = -1;
   let imageWidth = 0;
   let imageHeight = 0;
+
+  const legalBitDepths = {
+    0: [1, 2, 4, 8, 16],
+    2: [8, 16],
+    3: [1, 2, 4, 8],
+    4: [8, 16],
+    6: [8, 16],
+  };
 
   while (offset < data.length) {
     const header = readChunkHeader(data, offset);
@@ -102,12 +112,57 @@ function validateImage(data) {
       if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
         fail("entry image is " + width + "x" + height + ", expected 1024x1024");
       }
+      const bitDepth = data[offset + 16];
+      colorType = data[offset + 17];
+      const compression = data[offset + 18];
+      const filter = data[offset + 19];
+      const interlace = data[offset + 20];
+      const depths = legalBitDepths[colorType];
+      if (!depths) {
+        fail("IHDR color type " + colorType + " is not a PNG color type");
+      }
+      if (!depths.includes(bitDepth)) {
+        fail(
+          "IHDR bit depth " + bitDepth +
+            " is not legal for color type " + colorType,
+        );
+      }
+      if (compression !== 0) {
+        fail("IHDR compression method " + compression + " is not 0 (deflate)");
+      }
+      if (filter !== 0) {
+        fail("IHDR filter method " + filter + " is not 0 (adaptive)");
+      }
+      if (interlace !== 0 && interlace !== 1) {
+        fail("IHDR interlace method " + interlace + " is not 0 or 1");
+      }
       imageWidth = width;
       imageHeight = height;
       sawIhdr = true;
+    } else if (header.type === "IHDR") {
+      fail("entry image has a second IHDR chunk at offset " + offset);
+    }
+
+    if (header.type === "PLTE") {
+      if (sawPlte) {
+        fail("entry image has a second PLTE chunk at offset " + offset);
+      }
+      if (sawIdat) {
+        fail("PLTE chunk appears after IDAT at offset " + offset);
+      }
+      if (header.length === 0 || header.length % 3 !== 0) {
+        fail("PLTE chunk length " + header.length + " is not a multiple of 3");
+      }
+      if (header.length > 768) {
+        fail("PLTE chunk holds " + header.length / 3 + " entries, over 256");
+      }
+      sawPlte = true;
     }
 
     if (header.type === "IDAT") {
+      if (colorType === 3 && !sawPlte) {
+        fail("palette image reaches IDAT without a PLTE chunk");
+      }
       sawIdat = true;
     }
 
@@ -142,14 +197,41 @@ function validateImage(data) {
 const image = fs.readFileSync(sourcePath);
 validateImage(image);
 
-fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-fs.writeFileSync(outputPath, image);
-fs.chmodSync(outputPath, 0o644);
+const outputDir = path.dirname(outputPath);
+fs.mkdirSync(outputDir, { recursive: true });
+
+// Write to a sibling temp file, flush it, then rename over the target so a
+// crash mid-write can never leave a truncated entry image behind.
+const tempPath = path.join(
+  outputDir,
+  ".entry.png.tmp-" + process.pid + "-" + Date.now(),
+);
+try {
+  const fd = fs.openSync(tempPath, "w", 0o644);
+  try {
+    fs.writeSync(fd, image, 0, image.length, 0);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.chmodSync(tempPath, 0o644);
+  fs.renameSync(tempPath, outputPath);
+} catch (error) {
+  try {
+    fs.unlinkSync(tempPath);
+  } catch {
+    // Temp file may not exist if the failure happened before creation.
+  }
+  throw error;
+}
 
 const written = fs.readFileSync(outputPath);
 if (!written.equals(image)) {
   fail("written output does not match the source image");
 }
+// Re-run the full structural validation on the bytes that actually landed,
+// so the file the scorer reads is proven valid, not just identical.
+validateImage(written);
 const mode = fs.statSync(outputPath).mode & 0o777;
 if (mode !== 0o644) {
   fail("output mode is " + mode.toString(8) + ", expected 644");
