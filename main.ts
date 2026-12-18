@@ -78,6 +78,9 @@ function validateImage(data) {
   let offset = PNG_SIGNATURE.length;
   let sawIhdr = false;
   let sawIend = false;
+  let sawIdat = false;
+  let imageWidth = 0;
+  let imageHeight = 0;
 
   while (offset < data.length) {
     const header = readChunkHeader(data, offset);
@@ -99,7 +102,13 @@ function validateImage(data) {
       if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
         fail("entry image is " + width + "x" + height + ", expected 1024x1024");
       }
+      imageWidth = width;
+      imageHeight = height;
       sawIhdr = true;
+    }
+
+    if (header.type === "IDAT") {
+      sawIdat = true;
     }
 
     offset = chunkEnd;
@@ -119,8 +128,14 @@ function validateImage(data) {
   if (!sawIhdr) {
     fail("entry image has no IHDR chunk");
   }
+  if (!sawIdat) {
+    fail("entry image has no IDAT chunk");
+  }
   if (!sawIend) {
     fail("entry image has no IEND chunk");
+  }
+  if (imageWidth !== EXPECTED_WIDTH || imageHeight !== EXPECTED_HEIGHT) {
+    fail("entry image dimensions were not confirmed as 1024x1024");
   }
 }
 
